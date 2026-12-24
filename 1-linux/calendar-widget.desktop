@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar Widget
+Comment=Floating desktop calendar
+Exec=/usr/bin/python3 /home/amaldev/ARJUN/calendar-widget/1-linux/calendar_widget.py
+Icon=x-office-calendar
+Terminal=false
+Categories=Utility;
