@@ -1,0 +1,6 @@
+{
+  "appId": "local.calendarwidget.app",
+  "appName": "Calendar Widget",
+  "webDir": "www",
+  "backgroundColor": "#000000"
+}
