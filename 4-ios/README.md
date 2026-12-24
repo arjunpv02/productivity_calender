@@ -1,0 +1,11 @@
+# iOS
+Needs a Mac with Xcode (iOS apps cannot be built on Linux or Windows) and Node.js 18+.
+```
+npm install
+npx cap add ios          # creates the ios/ project (once)
+npx cap sync ios         # run again after changing www/
+npx cap open ios         # opens Xcode: pick your device, press Run
+```
+- A free Apple ID installs it on your own iPhone for 7 days at a time.
+- Permanent install / App Store / TestFlight needs the paid Apple Developer account.
+- Safe-area (notch) is handled in the CSS.
