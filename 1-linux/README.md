@@ -4,3 +4,9 @@ Run: `/usr/bin/python3 calendar_widget.py` (needs system Python with GTK3 / `pyt
 - App menu entry: copy `calendar-widget.desktop` to `~/.local/share/applications/`.
 - Start at login: copy it to `~/.config/autostart/`.
 - Data: `~/.config/calendar-widget/`.
+
+## Controls and tasks
+- Red button closes, yellow button hides to the dock.
+- **Calendar | Tasks** bar at the bottom. Opens on Calendar.
+- Tasks: per day, optional time (24-hour), High / Medium / Low priority. Red when the time has passed and it is not done.
+- Unfinished tasks are never moved automatically: use ↪ on a task, or **Carry all**.

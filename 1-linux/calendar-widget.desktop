@@ -6,3 +6,4 @@ Exec=/usr/bin/python3 /home/amaldev/ARJUN/calendar-widget/1-linux/calendar_widge
 Icon=x-office-calendar
 Terminal=false
 Categories=Utility;
+StartupWMClass=calendar_widget.py

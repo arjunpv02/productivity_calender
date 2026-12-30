@@ -22,7 +22,7 @@ if (!app.requestSingleInstanceLock()) {            // one window only: a second 
   app.whenReady().then(() => {
     state = Object.assign({ pinned: true }, load());
     const opts = { width: W, height: H, frame: false, transparent: true, resizable: false, maximizable: false,
-                   skipTaskbar: true, hasShadow: false, alwaysOnTop: state.pinned, backgroundColor: '#00000000',
+                   skipTaskbar: false, minimizable: true, hasShadow: false, alwaysOnTop: state.pinned, backgroundColor: '#00000000',
                    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } };
     if (state.pos) {                                // restore position only if it is still on a screen
       const [x, y] = state.pos;
@@ -42,5 +42,6 @@ if (!app.requestSingleInstanceLock()) {            // one window only: a second 
   ipcMain.handle('pin:get', () => state.pinned !== false);
   ipcMain.handle('pin:set', (_e, v) => { state.pinned = !!v; if (win) win.setAlwaysOnTop(state.pinned, 'floating'); save(state); });
   ipcMain.on('quit', () => app.quit());
+  ipcMain.on('hide', () => { if (win) win.minimize(); });
   app.on('window-all-closed', () => app.quit());
 }
