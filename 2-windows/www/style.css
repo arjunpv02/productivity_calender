@@ -141,3 +141,20 @@ input::placeholder { color: var(--dim2); }
 .add { background: var(--red); color: #fff; width: 2em; height: 2em; border-radius: 50%; font-size: 1.4em; flex: none; }
 #card ::-webkit-scrollbar { width: .4em; }
 #card ::-webkit-scrollbar-thumb { background: #3a3a3c; border-radius: .2em; }
+
+/* notes (iOS style) */
+.gold { color: #FFD60A; font-size: 1.25em; padding: .1em .4em; }
+#nq { flex: none; }
+textarea { flex: 1; min-height: 0; width: 100%; resize: none; background: transparent; color: #fff; border: none; outline: none;
+  font: inherit; font-size: 1.45em; line-height: 1.45; caret-color: #FFD60A; user-select: text; -webkit-user-select: text; }
+textarea::first-line { font-weight: bold; }
+.nhead { font-size: 1.6em; font-weight: bold; padding-top: .2em; }
+.group { flex: none; background: var(--card2); border-radius: 1.1em; }
+.note { display: block; width: 100%; text-align: left; padding: .6em 1em; border-top: 1px solid var(--line); }
+.note:first-child { border-top: none; }
+.note b, .note span { display: block; font-size: 1.35em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.note span { font-size: 1.15em; color: var(--grey); }
+.ntop, .nfoot { flex: none; display: flex; align-items: center; justify-content: space-between; gap: .4em; }
+.nfoot.left { justify-content: flex-start; }
+.count { color: var(--grey); font-size: 1.1em; }
+body.desktop textarea, body.desktop .note { -webkit-app-region: no-drag; }
