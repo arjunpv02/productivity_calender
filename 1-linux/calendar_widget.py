@@ -7,16 +7,24 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
+import sys
+import threading
 import time
+import webbrowser
 
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import cloud  # noqa: E402
+
 CONF_DIR = os.path.expanduser("~/.config/calendar-widget")
 EVENTS_FILE = os.path.join(CONF_DIR, "events.json")
 STATE_FILE = os.path.join(CONF_DIR, "state.json")
+SYNC_FILE = os.path.join(CONF_DIR, "server.json")  # only exists once connected
 TASKS_FILE = os.path.join(CONF_DIR, "tasks.json")
 NOTES_FILE = os.path.join(CONF_DIR, "notes.json")
 KEEP_DELETED = 30 * 86400
@@ -144,6 +152,7 @@ button.note:hover { background-color: #2c2c2e; }
 .ntitle { font-size: 14px; font-weight: bold; color: #fff; }
 .nsub { font-size: 12px; color: #8E8E93; }
 .nhead { font-size: 18px; font-weight: bold; color: #fff; }
+checkbutton label { font-size: 12px; }
 textview, textview text { background-color: #000000; color: #ffffff; font-size: 15px; caret-color: #FFD60A; }
 """).replace("RED", RED)
 # shrink every size >1px by SCALE (keeps 1px borders, 999px circles)
@@ -206,6 +215,8 @@ class CalendarWidget(Gtk.Window):
         old = time.time() - KEEP_DELETED
         self.notes = [n for n in load(NOTES_FILE, []) if not n["deleted"] or n["deleted"] > old]
         self.note, self.query, self.show_deleted = None, "", False
+        self.server = load(SYNC_FILE, None) or cloud.new_state()
+        self.busy, self.server_msg, self.server_url, self.upload = False, "", self.server["url"], True
 
         self.set_decorated(False)
         self.set_app_paintable(True)
@@ -236,6 +247,8 @@ class CalendarWidget(Gtk.Window):
         self.fit_height()
         self.move(*self.state.get("pos", [40, 40]))
         GLib.timeout_add_seconds(20, self.tick)
+        GLib.timeout_add_seconds(30, self.sync)
+        GLib.idle_add(lambda: self.sync() and False)
         self.overdue_seen = self.overdue_ids()
 
     # ---------- window behaviour
@@ -281,7 +294,7 @@ class CalendarWidget(Gtk.Window):
         it.set_active(self.state.get("pinned", True))
         it.connect("toggled", lambda *_: self.toggle_pin())
         m.append(it)
-        for label, fn in (("Go to today", self.go_today), ("Hide", self.iconify), ("Quit", self.destroy)):
+        for label, fn in (("Go to today", self.go_today), ("Server…", lambda: self.set_section("Server")), ("Hide", self.iconify), ("Quit", self.destroy)):
             mi = Gtk.MenuItem(label=label)
             mi.connect("activate", lambda *_a, fn=fn: fn())
             m.append(mi)
@@ -340,7 +353,7 @@ class CalendarWidget(Gtk.Window):
             {"Year": self.year_view, "Month": self.month_view, "Week": self.week_view}[self.tab](body)
         else:
             body.set_spacing(8)
-            {"Tasks": self.tasks_view, "Notes": self.notes_view}[self.section](body)
+            {"Tasks": self.tasks_view, "Notes": self.notes_view, "Server": self.server_view}[self.section](body)
         self.card.pack_start(body, True, True, 0)
         self.card.pack_end(self.tab_bar(), False, False, 0)
         self.card.show_all()
@@ -380,7 +393,10 @@ class CalendarWidget(Gtk.Window):
         pin.connect("clicked", lambda *_: self.toggle_pin())
         today = css(Gtk.Button(label="Today"), "flat")
         today.connect("clicked", lambda *_: self.go_today())
-        for w in (pin,) if self.section == "Notes" else (pin, today):
+        cloud_btn = css(Gtk.Button(label="☁"), "flat", None if self.server["token"] else "off")
+        cloud_btn.set_tooltip_text("Connected to server" if self.server["token"] else "Local only")
+        cloud_btn.connect("clicked", lambda *_: self.set_section("Server"))
+        for w in (pin, cloud_btn) if self.section in ("Notes", "Server") else (pin, cloud_btn, today):
             bar.pack_end(w, False, False, 0)
         return bar
 
@@ -585,6 +601,7 @@ class CalendarWidget(Gtk.Window):
     def save_tasks(self):
         self.tasks = {k: v for k, v in self.tasks.items() if v}
         save(TASKS_FILE, self.tasks)
+        self.changed()
         self.overdue_seen = self.overdue_ids()
         self.build()
 
@@ -780,6 +797,7 @@ class CalendarWidget(Gtk.Window):
             self.event_drafts.pop(d.isoformat(), None)
             save(STATE_FILE, self.state)
             save(EVENTS_FILE, self.events)
+            self.changed()
             self.build()
 
     def del_event(self, d, i):
@@ -788,8 +806,175 @@ class CalendarWidget(Gtk.Window):
         if not self.events[k]:
             del self.events[k]
         save(EVENTS_FILE, self.events)
+        self.changed()
         self.build()
 
+
+    # ---------- optional server
+    def save_server(self):
+        save(SYNC_FILE, self.server)
+        os.chmod(SYNC_FILE, 0o600)
+
+    def changed(self):
+        if not self.server["token"]:
+            return
+        cloud.track(self.server, self.tasks, self.notes)
+        self.save_server()
+        if getattr(self, "_push_id", None):
+            GLib.source_remove(self._push_id)
+
+        def push():
+            self._push_id = None
+            self.sync()
+            return False
+        self._push_id = GLib.timeout_add_seconds(3, push)
+
+    def sync(self):
+        if not self.server["token"] or self.busy:
+            return True
+        self.busy = True
+        state = self.server
+        sent = cloud.request_body(state, self.events, self.tasks, self.notes)
+        sent_events = cloud.pairs(self.events)
+
+        def work():
+            try:
+                reply, error = cloud.post(state["url"] + "/api/sync", sent, state["token"]), ""
+            except Exception as e:
+                reply, error = None, str(e)
+            GLib.idle_add(done, reply, error)
+
+        def done(reply, error):
+            self.busy = False
+            if state is not self.server:  # disconnected meanwhile
+                return False
+            if error == "unauthorized":
+                self.server["token"] = ""
+                self.server_msg = "Signed out by the server. Connect again."
+                self.save_server()
+                self.build()
+                return False
+            before = self.server_msg
+            changed = False
+            if reply:
+                changed = cloud.apply(state, sent, sent_events, reply, self.events, self.tasks, self.notes)
+                save(EVENTS_FILE, self.events)
+                save(TASKS_FILE, self.tasks)
+                save(NOTES_FILE, [n for n in self.notes if n["text"].strip()])
+                self.save_server()
+                self.server_msg = reply.get("warning") or f"Synced {dt.datetime.now():%H:%M}"
+            else:
+                self.server_msg = "Offline - will retry"
+            editing = self.section == "Notes" and self.note
+            typing = self.section == "Server" and not self.server["token"]
+            if (changed and not editing) or (self.section == "Server" and not typing and before != self.server_msg):
+                self.build()
+            return False
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def connect_server(self, code):
+        try:
+            url = cloud.clean_url(self.server_url)
+        except ValueError as e:
+            return self.show_server(str(e))
+        self.show_server("Connecting…")
+
+        def work():
+            try:
+                token, error = cloud.post(url + "/pair/claim", {"code": code})["token"], ""
+            except Exception as e:
+                token, error = "", str(e)
+            GLib.idle_add(done, token, error)
+
+        def done(token, error):
+            if not token:
+                return self.show_server(error)
+            backup = os.path.join(CONF_DIR, f"backup-{int(time.time())}")
+            os.makedirs(backup)
+            for f in (EVENTS_FILE, TASKS_FILE, NOTES_FILE):
+                if os.path.exists(f):
+                    shutil.copy2(f, backup)
+            self.server = dict(cloud.new_state(), url=url, token=token)
+            for n in self.notes:  # a fresh connect forgets an earlier "keep on this device"
+                n.pop("local", None)
+            for lst in self.tasks.values():
+                for t in lst:
+                    t.pop("local", None)
+            if not self.upload:
+                cloud.keep_local(self.server, self.events, self.tasks, self.notes)
+                save(TASKS_FILE, self.tasks)
+                save(NOTES_FILE, self.notes)
+            self.save_server()
+            self.server_msg = "Connected"
+            self.build()
+            self.sync()
+            return False
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_server(self, msg):
+        self.server_msg = msg
+        self.build()
+        return False
+
+    def disconnect(self):
+        url, token = self.server["url"], self.server["token"]
+
+        def bye():
+            try:
+                cloud.post(url + "/api/disconnect", {}, token)
+            except Exception:
+                pass
+        threading.Thread(target=bye, daemon=True).start()
+        self.server = dict(cloud.new_state(), url=url)
+        self.save_server()
+        self.show_server("Disconnected. Your data stays on this device.")
+
+    def open_sign_in(self):
+        try:
+            webbrowser.open(cloud.clean_url(self.server_url) + "/pair")
+        except ValueError as e:
+            self.show_server(str(e))
+
+    def server_view(self, body):
+        body.pack_start(lbl("Server", "bigtitle", xalign=0), False, False, 0)
+
+        def text(t, cls="nsub"):
+            l = lbl(t, cls, xalign=0)
+            l.set_line_wrap(True)
+            l.set_max_width_chars(10)
+            body.pack_start(l, False, False, 0)
+
+        def button(label, fn):
+            b = css(Gtk.Button(label=label), "flat")
+            b.connect("clicked", lambda *_: fn())
+            body.pack_start(b, False, False, 0)
+
+        if self.server["token"]:
+            text("Connected", "nhead")
+            text(self.server["url"])
+            text(self.server_msg)
+            button("Sync now", self.sync)
+            button("Disconnect", self.disconnect)
+        else:
+            text("Local only", "nhead")
+            text("Your data stays on this device. Connect only if you want it on other devices and in Claude.")
+            url = Gtk.Entry(width_chars=8)
+            url.set_placeholder_text("Server address")
+            url.set_text(self.server_url)
+            url.connect("changed", lambda e: setattr(self, "server_url", e.get_text()))
+            body.pack_start(url, False, False, 0)
+            button("1. Sign in with Google", self.open_sign_in)
+            code = Gtk.Entry(width_chars=8)
+            code.set_placeholder_text("2. Code from the sign-in page")
+            body.pack_start(code, False, False, 0)
+            up = Gtk.CheckButton(label="Upload what is already on this device")
+            up.set_active(self.upload)
+            up.connect("toggled", lambda c: setattr(self, "upload", c.get_active()))
+            body.pack_start(up, False, False, 0)
+            code.connect("activate", lambda e: self.connect_server(e.get_text()))
+            button("3. Connect", lambda: self.connect_server(code.get_text()))
+            text(self.server_msg)
 
     # ---------- autosave of half-typed entries
     def save_draft(self):
@@ -812,6 +997,7 @@ class CalendarWidget(Gtk.Window):
     # ---------- My Notes
     def save_notes(self):
         save(NOTES_FILE, [n for n in self.notes if n["text"].strip()])
+        self.changed()
 
     def drop_empty_note(self):
         self.notes = [n for n in self.notes if n["text"].strip()]
@@ -1020,5 +1206,4 @@ class CalendarApp(Gtk.Application):
 
 
 if __name__ == "__main__":
-    import sys
     CalendarApp().run(sys.argv)
