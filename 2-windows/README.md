@@ -15,3 +15,5 @@ npm run dist       # builds dist/Calendar Widget *.exe (portable)
 - **Calendar | Tasks** bar at the bottom. Opens on Calendar.
 - Tasks: per day, optional time (24-hour), High / Medium / Low priority. Red when the time has passed and it is not done.
 - Unfinished tasks are never moved automatically: use ↪ on a task, or **Carry all**.
+- **Notes** (bottom bar): pinned, search, date groups, checklists, Recently Deleted (30 days).
+- Everything is saved as you type, including half-typed tasks and events.

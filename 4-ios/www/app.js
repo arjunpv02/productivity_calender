@@ -31,10 +31,19 @@
     localStorage.setItem(TKEY, JSON.stringify(tasks));
   };
 
+  // notes and half-typed entries are saved as you type
+  const NKEY = 'calendar-widget-notes', DKEY = 'calendar-widget-drafts';
+  const read = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) || def; } catch (e) {
+    localStorage.setItem(k + '-damaged', localStorage.getItem(k)); return def; } };
+  const old = Date.now() - 30 * 864e5;                              // Recently Deleted keeps 30 days
+  let notes = read(NKEY, []).filter(n => !n.deleted || n.deleted > old);
+  const saveNotes = () => localStorage.setItem(NKEY, JSON.stringify(notes.filter(n => n.text.trim())));
+  const drafts = Object.assign({ task: '', time: '', pri: 1, events: {} }, read(DKEY, {}));
+
   let today = sod(new Date());
   const S = { tab: 'Month', sel: today, year: today.getFullYear(), month: new Date(today.getFullYear(), today.getMonth(), 1),
               week: wstart(today), pinned: true,
-              section: 'Calendar', day: today, draft: '', time: '', pri: 1, bad: false };
+              section: 'Calendar', day: today, draft: drafts.task, time: drafts.time, pri: drafts.pri, note: null, q: '', trash: false };
   const app = document.getElementById('app');
 
   // ---------- pieces
@@ -45,13 +54,14 @@
       ${S.section === 'Calendar' ? `<div class="seg">${['Year', 'Month', 'Week'].map(t =>
         `<button class="${t === S.tab ? 'active' : ''}" data-a="tab" data-v="${t}">${t}</button>`).join('')}</div>` : ''}
       <div class="spacer"></div>
-      <button class="flat small" data-a="today">Today</button>
+      ${S.section === 'Notes' ? '' : '<button class="flat small" data-a="today">Today</button>'}
       ${DESKTOP ? `<button class="flat small ${S.pinned ? '' : 'off'}" data-a="pin" title="Keep on top">📌</button>` : ''}
     </div>`;
 
   const ICONS = {
     Calendar: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>',
     Tasks: '<svg viewBox="0 0 24 24"><path d="M4 13l5 5L20 6"/></svg>',
+    Notes: '<svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
   };
   const tabbar = () => `<div class="tabbar">${Object.keys(ICONS).map(n =>
     `<button class="${n === S.section ? 'active' : ''}" data-a="section" data-v="${n}">${ICONS[n]}${n}</button>`).join('')}</div>`;
@@ -88,7 +98,7 @@
       <div class="tlist">${rows || '<div class="none empty">No tasks for this day</div>'}</div>
       <div class="addbox">
         <input id="tkin" autocomplete="off" enterkeyhint="done" placeholder="New task" value="${esc(S.draft)}">
-        <input id="tmin" type="time" title="Time (optional)" class="${S.bad ? 'bad' : ''}" value="${esc(S.time)}">
+        <input id="tmin" type="time" title="Time (optional)" value="${esc(S.time)}">
         <button class="pri p${S.pri}" data-a="dpri">${PRI[S.pri]}</button>
         <button class="add" data-a="tadd" title="Add task">+</button>
       </div>`;
@@ -100,6 +110,7 @@
     const k = iso(S.day);
     (tasks[k] = tasks[k] || []).push({ text, time: S.time, pri: S.pri, done: false });
     S.draft = ''; S.time = ''; S.pri = 1;
+    saveDrafts();
     saveTasks();
   }
 
@@ -185,7 +196,7 @@
         : '<div class="none">No Events</div>'}
       ${entry(d)}</div>`;
   }
-  const entry = d => `<input id="evin" autocomplete="off" enterkeyhint="done" placeholder="Add event on ${fmt(d, { month: 'short', day: 'numeric' })} + Enter">`;
+  const entry = d => `<input id="evin" data-k="${iso(d)}" value="${esc(drafts.events[iso(d)] || '')}" autocomplete="off" enterkeyhint="done" placeholder="Add event on ${fmt(d, { month: 'short', day: 'numeric' })} + Enter">`;
 
   // ---------- Week
   function weekView() {
@@ -208,18 +219,90 @@
     return h + '</div>' + (inWeek ? `<div class="evpanel" style="border:none;padding:0">${entry(S.sel)}</div>` : '');
   }
 
+  // ---------- My Notes
+  const saveDrafts = () => {
+    Object.assign(drafts, { task: S.draft, time: S.time, pri: S.pri });
+    localStorage.setItem(DKEY, JSON.stringify(drafts));
+  };
+  const BOX = '○ ', TICK = '● ';
+  const curNote = () => notes.find(n => n.id === S.note);
+  const dropEmpty = () => { notes = notes.filter(n => n.text.trim()); };
+
+  function noteGroup(n) {
+    if (n.pinned && !n.deleted) return 'Pinned';
+    const d = sod(new Date(n.updated)), age = Math.round((today - d) / 864e5);
+    if (age <= 0) return 'Today';
+    if (age === 1) return 'Yesterday';
+    if (age <= 7) return 'Previous 7 Days';
+    if (age <= 30) return 'Previous 30 Days';
+    return d.getFullYear() === today.getFullYear() ? MONTHS[d.getMonth()] : String(d.getFullYear());
+  }
+
+  function noteList() {
+    const q = S.q.toLowerCase();
+    const found = notes.filter(n => !!n.deleted === S.trash && n.text.toLowerCase().includes(q))
+      .sort((a, b) => (!S.trash && b.pinned - a.pinned) || b.updated - a.updated);
+    let group = null, h = '';
+    for (const n of found) {
+      const g = noteGroup(n);
+      if (g !== group) { h += `${group === null ? '' : '</div>'}<div class="nhead">${g}</div><div class="group">`; group = g; }
+      const lines = n.text.split('\n').map(l => l.trim()).filter(Boolean);
+      const d = new Date(n.updated);
+      const when = sod(d) >= today ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : `${d.getDate()}/${d.getMonth() + 1}/${pad(d.getFullYear() % 100)}`;
+      h += `<button class="note" data-a="nopen" data-v="${n.id}"><b>${esc(lines[0] || 'New Note')}</b>
+            <span>${when}&ensp;${esc(lines[1] || 'No additional text')}</span></button>`;
+    }
+    return h ? h + '</div>' : '<div class="none empty">No Notes</div>';
+  }
+
+  function notesView() {
+    const n = curNote();
+    if (n) return `<div class="ntop"><button class="gold" data-a="nback">‹ Notes</button><span class="spacer"></span>
+        ${n.deleted ? '<button class="gold" data-a="nrecover">Recover</button><button class="gold" data-a="npurge">Delete Forever</button>'
+          : `<button class="gold" data-a="npin">${n.pinned ? 'Unpin' : 'Pin'}</button><button class="gold" data-a="ndel">Delete</button>`}</div>
+      <textarea id="ntext" placeholder="Title" ${n.deleted ? 'readonly' : ''}>${esc(n.text)}</textarea>
+      ${n.deleted ? '' : '<div class="nfoot left"><button class="gold" data-a="ncheck">○ Checklist</button><button class="gold" data-a="ntick">● Tick line</button></div>'}`;
+    const live = notes.filter(x => !x.deleted).length, gone = notes.length - live;
+    return `<div class="big">${S.trash ? 'Recently Deleted' : 'My Notes'}</div>
+      <input id="nq" type="search" autocomplete="off" placeholder="Search" value="${esc(S.q)}">
+      <div id="nlist" class="tlist">${noteList()}</div>
+      <div class="nfoot">${S.trash ? '<button class="gold" data-a="ntrash">‹ Notes</button><span></span><span></span>'
+        : `${gone ? `<button class="gold" data-a="ntrash">Deleted (${gone})</button>` : '<span></span>'}
+           <span class="count">${live} Note${live === 1 ? '' : 's'}</span><button class="gold" data-a="nnew">✎ New</button>`}</div>`;
+  }
+
+  // edit the line the cursor is on
+  function checklist(tick) {
+    const t = document.getElementById('ntext'), pos = t.selectionStart;
+    const start = t.value.lastIndexOf('\n', pos - 1) + 1;
+    const cur = t.value.slice(start, start + 2), has = cur === BOX || cur === TICK;
+    const mark = tick ? (cur === BOX ? TICK : BOX) : (has ? '' : BOX);
+    t.value = t.value.slice(0, start) + mark + t.value.slice(start + (has ? 2 : 0));
+    const at = Math.max(start, pos + mark.length - (has ? 2 : 0));
+    t.focus(); t.setSelectionRange(at, at);
+    t.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
   // ---------- render + actions
   let seen = '';
   function render() {
     const body = S.section === 'Calendar'
       ? countdown() + `<div class="body">${{ Year: yearView, Month: monthView, Week: weekView }[S.tab]()}</div>`
-      : `<div class="body tasks">${tasksView()}</div>`;
+      : `<div class="body tasks">${S.section === 'Tasks' ? tasksView() : notesView()}</div>`;
     app.innerHTML = `<div id="card">${topbar()}${body}${tabbar()}</div>`;
     seen = overdueSig();
   }
 
   const go = {
-    section: v => { S.section = v; },
+    section: v => { dropEmpty(); S.note = null; S.trash = false; S.section = v; },
+    nopen: v => { S.note = +v; },
+    nnew: () => { S.note = Math.max(Date.now(), ...notes.map(n => n.id + 1)); notes.push({ id: S.note, text: '', pinned: false, updated: Date.now(), deleted: 0 }); },
+    nback: () => { dropEmpty(); S.note = null; },
+    npin: () => { const n = curNote(); n.pinned = !n.pinned; saveNotes(); },
+    ndel: () => { curNote().deleted = Date.now(); saveNotes(); S.note = null; },
+    nrecover: () => { curNote().deleted = 0; saveNotes(); S.note = null; },
+    npurge: () => { notes = notes.filter(n => n.id !== S.note); saveNotes(); S.note = null; },
+    ntrash: () => { S.trash = !S.trash; },
     tab: v => { S.tab = v; },
     today: () => { S.sel = S.day = today; S.year = today.getFullYear(); S.month = new Date(today.getFullYear(), today.getMonth(), 1); S.week = wstart(today); },
     tday: v => { S.day = addDays(S.day, +v); },
@@ -234,7 +317,7 @@
       });
       saveTasks();
     },
-    dpri: () => { S.pri = (S.pri + 1) % 3; },
+    dpri: () => { S.pri = (S.pri + 1) % 3; saveDrafts(); },
     tadd: addTask,
     hide: () => window.native.hide(),
     shift: v => {
@@ -260,14 +343,20 @@
 
   app.addEventListener('click', e => {
     const t = e.target.closest('[data-a]');
-    if (!t || !go[t.dataset.a]) return;
+    if (!t) return;
+    if (t.dataset.a === 'ncheck' || t.dataset.a === 'ntick') return checklist(t.dataset.a === 'ntick');   // no re-render
+    if (!go[t.dataset.a]) return;
     go[t.dataset.a](t.dataset.v);
     render();
   });
 
   app.addEventListener('input', e => {
-    if (e.target.id === 'tkin') S.draft = e.target.value;
-    if (e.target.id === 'tmin') S.time = e.target.value;
+    const { id, value, dataset } = e.target;
+    if (id === 'tkin') { S.draft = value; saveDrafts(); }
+    if (id === 'tmin') { S.time = value; saveDrafts(); }
+    if (id === 'evin') { if (value) drafts.events[dataset.k] = value; else delete drafts.events[dataset.k]; saveDrafts(); }
+    if (id === 'ntext') { const n = curNote(); n.text = value; n.updated = Date.now(); saveNotes(); }
+    if (id === 'nq') { S.q = value; document.getElementById('nlist').innerHTML = noteList(); }
   });
 
   app.addEventListener('keydown', e => {
@@ -283,12 +372,14 @@
     const k = iso(S.sel);
     (events[k] = events[k] || []).push(text);
     saveEvents();
+    delete drafts.events[k];
+    saveDrafts();
     render();
     const inp = document.getElementById('evin');
     if (inp) inp.focus();
   });
 
-  if (DESKTOP) document.addEventListener('keydown', e => { if (e.key === 'Escape') window.native.quit(); });
+  if (DESKTOP) document.addEventListener('keydown', e => { if (e.key === 'Escape') { if (S.note) { dropEmpty(); S.note = null; render(); } else window.native.quit(); } });
 
   // roll over at midnight / when the phone wakes up
   const tick = () => {
