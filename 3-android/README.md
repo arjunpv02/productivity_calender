@@ -11,3 +11,8 @@ Or from the terminal: `cd android && ./gradlew assembleDebug`
 
 Install on the phone: copy the .apk over and allow "install unknown apps".
 Tip: for the system status-bar to match the black theme, add `@capacitor/status-bar` later if it looks off.
+
+## Controls and tasks
+- **Calendar | Tasks** bar at the bottom. Opens on Calendar.
+- Tasks: per day, optional time (24-hour), High / Medium / Low priority. Red when the time has passed and it is not done.
+- Unfinished tasks are never moved automatically: use ↪ on a task, or **Carry all**.

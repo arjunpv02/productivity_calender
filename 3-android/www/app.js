@@ -1,5 +1,5 @@
 /* Calendar widget - same design/logic as the Linux version.
-   Tabs Year / Month / Week, Monday-first weeks, past days dimmed, red "days left" countdown. */
+   Calendar (Year / Month / Week) and a daily task manager. Past days dimmed, overdue tasks in red. */
 (() => {
   const DESKTOP = !!window.native;           // set by Electron preload (Windows)
   document.body.classList.add(DESKTOP ? 'desktop' : 'mobile');
@@ -22,21 +22,91 @@
   try { events = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { events = {}; }
   const saveEvents = () => localStorage.setItem(KEY, JSON.stringify(events));
 
+  const TKEY = 'calendar-widget-tasks';
+  const PRI = ['High', 'Medium', 'Low'];
+  let tasks = {};
+  try { tasks = JSON.parse(localStorage.getItem(TKEY) || '{}'); } catch (e) { tasks = {}; }
+  const saveTasks = () => {
+    Object.keys(tasks).forEach(k => { if (!tasks[k].length) delete tasks[k]; });
+    localStorage.setItem(TKEY, JSON.stringify(tasks));
+  };
+
   let today = sod(new Date());
   const S = { tab: 'Month', sel: today, year: today.getFullYear(), month: new Date(today.getFullYear(), today.getMonth(), 1),
-              week: wstart(today), pinned: true };
+              week: wstart(today), pinned: true,
+              section: 'Calendar', day: today, draft: '', time: '', pri: 1, bad: false };
   const app = document.getElementById('app');
 
   // ---------- pieces
   const topbar = () => `
     <div class="bar">
-      <div class="seg">${['Year', 'Month', 'Week'].map(t =>
-        `<button class="${t === S.tab ? 'active' : ''}" data-a="tab" data-v="${t}">${t}</button>`).join('')}</div>
+      ${DESKTOP ? `<button class="light close" data-a="quit" title="Close">×</button>
+                   <button class="light hide" data-a="hide" title="Hide to taskbar">–</button>` : ''}
+      ${S.section === 'Calendar' ? `<div class="seg">${['Year', 'Month', 'Week'].map(t =>
+        `<button class="${t === S.tab ? 'active' : ''}" data-a="tab" data-v="${t}">${t}</button>`).join('')}</div>` : ''}
       <div class="spacer"></div>
       <button class="flat small" data-a="today">Today</button>
-      ${DESKTOP ? `<button class="flat small ${S.pinned ? '' : 'off'}" data-a="pin" title="Keep on top">📌</button>
-                   <button class="flat small off" data-a="quit">✕</button>` : ''}
+      ${DESKTOP ? `<button class="flat small ${S.pinned ? '' : 'off'}" data-a="pin" title="Keep on top">📌</button>` : ''}
     </div>`;
+
+  const ICONS = {
+    Calendar: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>',
+    Tasks: '<svg viewBox="0 0 24 24"><path d="M4 13l5 5L20 6"/></svg>',
+  };
+  const tabbar = () => `<div class="tabbar">${Object.keys(ICONS).map(n =>
+    `<button class="${n === S.section ? 'active' : ''}" data-a="section" data-v="${n}">${ICONS[n]}${n}</button>`).join('')}</div>`;
+
+  // ---------- Tasks
+  const nowHM = () => { const n = new Date(); return `${pad(n.getHours())}:${pad(n.getMinutes())}`; };
+  const overdue = (k, t) => !t.done && (k < iso(today) || (k === iso(today) && !!t.time && t.time < nowHM()));
+  const overdueSig = () => (tasks[iso(S.day)] || []).map(t => overdue(iso(S.day), t) ? 1 : 0).join('');
+  const earlierOpen = () => Object.keys(tasks).filter(k => k < iso(today)).sort()
+    .flatMap(k => tasks[k].filter(t => !t.done).map(() => k));
+
+  function tasksView() {
+    const d = S.day, k = iso(d), list = tasks[k] || [], isToday = k === iso(today);
+    const done = list.filter(t => t.done).length, over = list.filter(t => overdue(k, t)).length;
+    const earlier = earlierOpen();
+    const order = list.map((t, i) => [t, i]).sort((a, b) =>
+      a[0].done - b[0].done || a[0].pri - b[0].pri || (a[0].time || '99:99').localeCompare(b[0].time || '99:99'));
+    const rows = order.map(([t, i]) => {
+      const o = overdue(k, t);
+      const meta = [t.time, o ? 'Overdue' : ''].filter(Boolean).join(' · ');
+      return `<div class="task ${t.done ? 'done' : ''} ${o ? 'over' : ''}">
+        <button class="check ${t.done ? 'on' : ''}" data-a="tdone" data-v="${i}">✓</button>
+        <div class="tmid"><div class="ttext">${esc(t.text)}</div>${meta ? `<div class="tmeta">${meta}</div>` : ''}</div>
+        <button class="pri p${t.pri}" data-a="tpri" data-v="${i}" title="${PRI[t.pri]} priority">${PRI[t.pri][0]}</button>
+        ${t.done ? '' : `<button class="flat" data-a="tcarry" data-v="${i}" title="${d < today ? 'Carry to today' : 'Carry to next day'}">↪</button>`}
+        <button class="x" data-a="tdel" data-v="${i}">✕</button></div>`;
+    }).join('');
+    return `<div class="nav"><div class="big ${isToday ? 'red' : ''}">${isToday ? 'Today' : fmt(d, { weekday: 'short', month: 'short', day: 'numeric' })}</div>
+        <div class="arrows"><button class="flat" data-a="tday" data-v="-1">‹</button><button class="flat" data-a="tday" data-v="1">›</button></div></div>
+      <div class="cd"><div class="cd-line"><span class="tsum">${done} of ${list.length} done</span>${over ? `<span class="cd-big">${over} overdue</span>` : ''}</div>
+        <div class="pb"><i style="width:${list.length ? done / list.length * 100 : 0}%"></i></div></div>
+      ${isToday && earlier.length ? `<div class="carry"><button class="flat small" data-a="tgo" data-v="${earlier[0]}">${earlier.length} unfinished from earlier days</button>
+        <button class="flat small" data-a="tcarryall">Carry all</button></div>` : ''}
+      <div class="tlist">${rows || '<div class="none empty">No tasks for this day</div>'}</div>
+      <div class="addbox">
+        <input id="tkin" autocomplete="off" enterkeyhint="done" placeholder="New task" value="${esc(S.draft)}">
+        <input id="tmin" type="time" title="Time (optional)" class="${S.bad ? 'bad' : ''}" value="${esc(S.time)}">
+        <button class="pri p${S.pri}" data-a="dpri">${PRI[S.pri]}</button>
+        <button class="add" data-a="tadd" title="Add task">+</button>
+      </div>`;
+  }
+
+  function addTask() {
+    const text = S.draft.trim();
+    if (!text) return;
+    const k = iso(S.day);
+    (tasks[k] = tasks[k] || []).push({ text, time: S.time, pri: S.pri, done: false });
+    S.draft = ''; S.time = ''; S.pri = 1;
+    saveTasks();
+  }
+
+  function moveTask(k, i, to) {
+    const [t] = tasks[k].splice(i, 1);
+    (tasks[to] = tasks[to] || []).push(t);
+  }
 
   function countdown() {
     const y = today.getFullYear();
@@ -139,14 +209,34 @@
   }
 
   // ---------- render + actions
+  let seen = '';
   function render() {
-    const view = { Year: yearView, Month: monthView, Week: weekView }[S.tab]();
-    app.innerHTML = `<div id="card">${topbar()}${countdown()}<div class="body">${view}</div></div>`;
+    const body = S.section === 'Calendar'
+      ? countdown() + `<div class="body">${{ Year: yearView, Month: monthView, Week: weekView }[S.tab]()}</div>`
+      : `<div class="body tasks">${tasksView()}</div>`;
+    app.innerHTML = `<div id="card">${topbar()}${body}${tabbar()}</div>`;
+    seen = overdueSig();
   }
 
   const go = {
+    section: v => { S.section = v; },
     tab: v => { S.tab = v; },
-    today: () => { S.sel = today; S.year = today.getFullYear(); S.month = new Date(today.getFullYear(), today.getMonth(), 1); S.week = wstart(today); },
+    today: () => { S.sel = S.day = today; S.year = today.getFullYear(); S.month = new Date(today.getFullYear(), today.getMonth(), 1); S.week = wstart(today); },
+    tday: v => { S.day = addDays(S.day, +v); },
+    tgo: v => { S.day = parse(v); },
+    tdone: i => { const t = tasks[iso(S.day)][+i]; t.done = !t.done; saveTasks(); },
+    tpri: i => { const t = tasks[iso(S.day)][+i]; t.pri = (t.pri + 1) % 3; saveTasks(); },
+    tdel: i => { tasks[iso(S.day)].splice(+i, 1); saveTasks(); },
+    tcarry: i => { moveTask(iso(S.day), +i, iso(S.day < today ? today : addDays(S.day, 1))); saveTasks(); },
+    tcarryall: () => {
+      Object.keys(tasks).filter(k => k < iso(today)).forEach(k => {
+        for (let i = tasks[k].length - 1; i >= 0; i--) if (!tasks[k][i].done) moveTask(k, i, iso(today));
+      });
+      saveTasks();
+    },
+    dpri: () => { S.pri = (S.pri + 1) % 3; },
+    tadd: addTask,
+    hide: () => window.native.hide(),
     shift: v => {
       const n = +v;
       if (S.tab === 'Year') S.year += n;
@@ -175,7 +265,18 @@
     render();
   });
 
+  app.addEventListener('input', e => {
+    if (e.target.id === 'tkin') S.draft = e.target.value;
+    if (e.target.id === 'tmin') S.time = e.target.value;
+  });
+
   app.addEventListener('keydown', e => {
+    if ((e.target.id === 'tkin' || e.target.id === 'tmin') && e.key === 'Enter') {
+      addTask(); render();
+      const inp = document.getElementById('tkin');
+      if (inp) inp.focus();
+      return;
+    }
     if (e.target.id !== 'evin' || e.key !== 'Enter') return;
     const text = e.target.value.trim();
     if (!text) return;
@@ -190,8 +291,17 @@
   if (DESKTOP) document.addEventListener('keydown', e => { if (e.key === 'Escape') window.native.quit(); });
 
   // roll over at midnight / when the phone wakes up
-  const tick = () => { const t = sod(new Date()); if (iso(t) !== iso(today)) { today = t; render(); } };
-  setInterval(tick, 60000);
+  const tick = () => {
+    const t = sod(new Date());
+    if (iso(t) !== iso(today)) { if (iso(S.day) === iso(today)) S.day = t; today = t; render(); }
+    else if (S.section === 'Tasks' && overdueSig() !== seen) {   // a task just passed its time
+      const id = document.activeElement && document.activeElement.id;
+      render();
+      const inp = id && document.getElementById(id);
+      if (inp) inp.focus();
+    }
+  };
+  setInterval(tick, 20000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 
   if (DESKTOP) window.native.getPin().then(v => { S.pinned = v; render(); });
