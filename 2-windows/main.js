@@ -1,5 +1,5 @@
 // Windows shell: frameless, rounded, always-on-top calendar widget. Same UI as Linux (www/).
-const { app, BrowserWindow, ipcMain, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -31,6 +31,10 @@ if (!app.requestSingleInstanceLock()) {            // one window only: a second 
     }
     win = new BrowserWindow(opts);
     win.setMenuBarVisibility(false);
+    win.webContents.setWindowOpenHandler(({ url }) => {   // sign-in opens in the real browser
+      if (/^https:|^http:\/\/(localhost|127\.0\.0\.1)/.test(url)) shell.openExternal(url);
+      return { action: 'deny' };
+    });
     if (state.pinned) win.setAlwaysOnTop(true, 'floating');
     win.loadFile(path.join(__dirname, 'www', 'index.html'));
     let t = null;

@@ -20,7 +20,7 @@
 
   let events = {};
   try { events = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { events = {}; }
-  const saveEvents = () => localStorage.setItem(KEY, JSON.stringify(events));
+  const saveEvents = () => { localStorage.setItem(KEY, JSON.stringify(events)); changed(); };
 
   const TKEY = 'calendar-widget-tasks';
   const PRI = ['High', 'Medium', 'Low'];
@@ -29,6 +29,7 @@
   const saveTasks = () => {
     Object.keys(tasks).forEach(k => { if (!tasks[k].length) delete tasks[k]; });
     localStorage.setItem(TKEY, JSON.stringify(tasks));
+    changed();
   };
 
   // notes and half-typed entries are saved as you type
@@ -37,7 +38,7 @@
     localStorage.setItem(k + '-damaged', localStorage.getItem(k)); return def; } };
   const old = Date.now() - 30 * 864e5;                              // Recently Deleted keeps 30 days
   let notes = read(NKEY, []).filter(n => !n.deleted || n.deleted > old);
-  const saveNotes = () => localStorage.setItem(NKEY, JSON.stringify(notes.filter(n => n.text.trim())));
+  const saveNotes = () => { localStorage.setItem(NKEY, JSON.stringify(notes.filter(n => n.text.trim()))); changed(); };
   const drafts = Object.assign({ task: '', time: '', pri: 1, events: {} }, read(DKEY, {}));
 
   let today = sod(new Date());
@@ -54,7 +55,8 @@
       ${S.section === 'Calendar' ? `<div class="seg">${['Year', 'Month', 'Week'].map(t =>
         `<button class="${t === S.tab ? 'active' : ''}" data-a="tab" data-v="${t}">${t}</button>`).join('')}</div>` : ''}
       <div class="spacer"></div>
-      ${S.section === 'Notes' ? '' : '<button class="flat small" data-a="today">Today</button>'}
+      ${['Notes', 'Server'].includes(S.section) ? '' : '<button class="flat small" data-a="today">Today</button>'}
+      <button class="flat small ${server.token ? '' : 'off'}" data-a="section" data-v="Server" title="${server.token ? 'Connected' : 'Local only'}">☁</button>
       ${DESKTOP ? `<button class="flat small ${S.pinned ? '' : 'off'}" data-a="pin" title="Keep on top">📌</button>` : ''}
     </div>`;
 
@@ -283,12 +285,101 @@
     t.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
+  // ---------- optional server (local only until the user connects)
+  const SKEY = 'calendar-widget-server';
+  let server = read(SKEY, null) || Cloud.newState();
+  let busy = false, serverMsg = '', upload = true, serverUrl = server.url, pushTimer = null;
+  const saveServer = () => localStorage.setItem(SKEY, JSON.stringify(server));
+  const data = () => ({ events, tasks, notes });
+
+  function changed() {
+    if (!server.token) return;
+    Cloud.track(server, data());
+    saveServer();
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(sync, 3000);
+  }
+
+  function refresh() {                         // re-render without losing the cursor
+    const a = document.activeElement, id = a && a.id, pos = a && a.selectionStart;
+    render();
+    const el = id && document.getElementById(id);
+    if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (e) { /* time inputs */ } }
+  }
+
+  async function sync() {
+    if (!server.token || busy) return;
+    busy = true;
+    const state = server, sent = Cloud.requestBody(state, data()), sentEvents = Cloud.count(events), before = serverMsg;
+    let updated = false;
+    try {
+      const reply = await Cloud.post(state.url + '/api/sync', sent, state.token);
+      if (state === server) {
+        updated = Cloud.apply(state, sent, sentEvents, reply, data());
+        localStorage.setItem(KEY, JSON.stringify(events));
+        localStorage.setItem(TKEY, JSON.stringify(tasks));
+        localStorage.setItem(NKEY, JSON.stringify(notes.filter(n => n.text.trim())));
+        saveServer();
+        serverMsg = reply.warning || `Synced ${nowHM()}`;
+      }
+    } catch (e) {
+      if (state === server && e.message === 'unauthorized') {
+        server.token = ''; serverMsg = 'Signed out by the server. Connect again.'; saveServer(); updated = true;
+      } else serverMsg = 'Offline - will retry';
+    }
+    busy = false;
+    const typing = document.activeElement && ['ntext', 'surl', 'scode'].includes(document.activeElement.id);
+    if ((updated && !typing) || (S.section === 'Server' && server.token && before !== serverMsg)) refresh();
+  }
+
+  async function connect() {
+    const code = document.getElementById('scode').value;
+    try {
+      const url = Cloud.cleanUrl(serverUrl);
+      const { token } = await Cloud.post(url + '/pair/claim', { code });
+      [['events', events], ['tasks', tasks], ['notes', notes]].forEach(([n, v]) =>
+        localStorage.setItem(`calendar-widget-backup-${n}`, JSON.stringify(v)));
+      server = Object.assign(Cloud.newState(), { url, token });
+      Object.values(tasks).forEach(l => l.forEach(t => delete t.local));
+      notes.forEach(n => delete n.local);
+      if (!upload) {
+        Cloud.keepLocal(server, data());
+        localStorage.setItem(TKEY, JSON.stringify(tasks));
+        localStorage.setItem(NKEY, JSON.stringify(notes));
+      }
+      saveServer();
+      serverMsg = 'Connected';
+      render();
+      sync();
+    } catch (e) { serverMsg = e.message; render(); }
+  }
+
+  function disconnect() {
+    Cloud.post(server.url + '/api/disconnect', {}, server.token).catch(() => {});
+    server = Object.assign(Cloud.newState(), { url: server.url });
+    saveServer();
+    serverMsg = 'Disconnected. Your data stays on this device.';
+  }
+
+  function serverView() {
+    const msg = `<div class="nsubtext">${esc(serverMsg)}</div>`;
+    if (server.token) return `<div class="big">Server</div><div class="nhead">Connected</div><div class="nsubtext">${esc(server.url)}</div>${msg}
+      <button class="flat small" data-a="ssync">Sync now</button><button class="flat small" data-a="sdisconnect">Disconnect</button>`;
+    return `<div class="big">Server</div><div class="nhead">Local only</div>
+      <div class="nsubtext">Your data stays on this device. Connect only if you want it on other devices and in Claude.</div>
+      <input id="surl" type="url" autocomplete="off" autocapitalize="off" placeholder="Server address" value="${esc(serverUrl)}">
+      <button class="flat small" data-a="ssignin">1. Sign in with Google</button>
+      <input id="scode" autocomplete="off" autocapitalize="characters" placeholder="2. Code from the sign-in page">
+      <label class="check-row"><input id="sup" type="checkbox" ${upload ? 'checked' : ''}> Upload what is already on this device</label>
+      <button class="flat small" data-a="sconnect">3. Connect</button>${msg}`;
+  }
+
   // ---------- render + actions
   let seen = '';
   function render() {
     const body = S.section === 'Calendar'
       ? countdown() + `<div class="body">${{ Year: yearView, Month: monthView, Week: weekView }[S.tab]()}</div>`
-      : `<div class="body tasks">${S.section === 'Tasks' ? tasksView() : notesView()}</div>`;
+      : `<div class="body tasks">${S.section === 'Tasks' ? tasksView() : S.section === 'Notes' ? notesView() : serverView()}</div>`;
     app.innerHTML = `<div id="card">${topbar()}${body}${tabbar()}</div>`;
     seen = overdueSig();
   }
@@ -320,6 +411,10 @@
     dpri: () => { S.pri = (S.pri + 1) % 3; saveDrafts(); },
     tadd: addTask,
     hide: () => window.native.hide(),
+    ssync: () => { sync(); },
+    sconnect: () => { connect(); },
+    sdisconnect: disconnect,
+    ssignin: () => { try { window.open(Cloud.cleanUrl(serverUrl) + '/pair', '_blank'); } catch (e) { serverMsg = e.message; } },
     shift: v => {
       const n = +v;
       if (S.tab === 'Year') S.year += n;
@@ -352,6 +447,8 @@
 
   app.addEventListener('input', e => {
     const { id, value, dataset } = e.target;
+    if (id === 'surl') serverUrl = value;
+    if (id === 'sup') upload = e.target.checked;
     if (id === 'tkin') { S.draft = value; saveDrafts(); }
     if (id === 'tmin') { S.time = value; saveDrafts(); }
     if (id === 'evin') { if (value) drafts.events[dataset.k] = value; else delete drafts.events[dataset.k]; saveDrafts(); }
@@ -393,8 +490,10 @@
     }
   };
   setInterval(tick, 20000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+  setInterval(sync, 30000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { tick(); sync(); } });
 
   if (DESKTOP) window.native.getPin().then(v => { S.pinned = v; render(); });
   render();
+  sync();
 })();

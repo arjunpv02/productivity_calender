@@ -18,3 +18,4 @@ Tip: for the system status-bar to match the black theme, add `@capacitor/status-
 - Unfinished tasks are never moved automatically: use ↪ on a task, or **Carry all**.
 - **Notes** (bottom bar): pinned, search, date groups, checklists, Recently Deleted (30 days).
 - Everything is saved as you type, including half-typed tasks and events.
+- **☁ Server** (optional): data stays on this device until you connect. Setup: `0-service/README.md` on `main`.
