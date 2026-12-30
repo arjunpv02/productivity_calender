@@ -9,3 +9,8 @@ npx cap open ios         # opens Xcode: pick your device, press Run
 - A free Apple ID installs it on your own iPhone for 7 days at a time.
 - Permanent install / App Store / TestFlight needs the paid Apple Developer account.
 - Safe-area (notch) is handled in the CSS.
+
+## Controls and tasks
+- **Calendar | Tasks** bar at the bottom. Opens on Calendar.
+- Tasks: per day, optional time (24-hour), High / Medium / Low priority. Red when the time has passed and it is not done.
+- Unfinished tasks are never moved automatically: use ↪ on a task, or **Carry all**.
