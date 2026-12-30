@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Desktop calendar widget (GTK3) - iPhone dark-mode style.
-Tabs: Year / Month / Week. Past days dimmed, red countdown of days left."""
+Calendar (Year / Month / Week) and a daily task manager.
+Past days dimmed, red countdown of days left, overdue tasks in red."""
 import calendar
 import datetime as dt
 import json
@@ -15,6 +16,8 @@ from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 CONF_DIR = os.path.expanduser("~/.config/calendar-widget")
 EVENTS_FILE = os.path.join(CONF_DIR, "events.json")
 STATE_FILE = os.path.join(CONF_DIR, "state.json")
+TASKS_FILE = os.path.join(CONF_DIR, "tasks.json")
+PRIORITIES = ("High", "Medium", "Low")
 SCALE = 0.75
 EV_LIST_H = 60  # px of Month event list before it scrolls
 W, H = int(430 * SCALE), int(760 * SCALE)
@@ -25,7 +28,8 @@ CSS = ("""
 window { background: transparent; }
 button { min-height: 0; min-width: 0; }
 separator { margin: 0; }
-#card { background-color: #000000; border-radius: 22px; border: 1px solid #1c1c1e; padding: 14px 16px; }
+#card { background-image: linear-gradient(to bottom, #101014, #000000 35%); background-color: #000000;
+        border-radius: 22px; border: 1px solid #2c2c2e; padding: 14px 16px; }
 scrolledwindow, viewport { background: transparent; border: none; }
 label { color: #ffffff; }
 
@@ -91,6 +95,41 @@ button.day.today.sel .num { background-color: RED; color: #fff; }
 entry { background-color: #1c1c1e; color: #fff; border: none; border-radius: 10px; min-height: 30px; box-shadow: none; }
 button.x { background: transparent; border: none; box-shadow: none; padding: 0 6px; min-height: 0; }
 button.x label { color: #636366; }
+
+/* mac style window buttons */
+button.light { border: none; box-shadow: none; padding: 0; min-width: 16px; min-height: 16px; border-radius: 999px; }
+button.light.close { background: #FF5F57; }
+button.light.hide { background: #FEBC2E; }
+button.light label { color: transparent; font-size: 11px; font-weight: bold; }
+button.light:hover label { color: #4a2a00; }
+
+/* bottom bar */
+.tabbar { border-top: 1px solid #2c2c2e; padding-top: 8px; }
+.tabbar button { background: transparent; border: none; box-shadow: none; border-radius: 12px; padding: 4px 0; }
+.tabbar button label { color: #8E8E93; font-size: 14px; font-weight: bold; }
+.tabbar button image { color: #8E8E93; }
+.tabbar button.active { background-color: #1c1c1e; }
+.tabbar button.active label, .tabbar button.active image { color: RED; }
+
+/* tasks */
+.task { background-color: #1c1c1e; border-radius: 12px; padding: 8px 8px; border: 1px solid #262628; }
+.task.over { background-color: #2a0f0e; border-color: #6b1f1a; }
+.task.over .ttext, .task.over .tmeta { color: RED; }
+.ttext { font-size: 14px; color: #fff; }
+.tmeta { font-size: 11px; color: #8E8E93; }
+.task.done .ttext { color: #636366; text-decoration-line: line-through; }
+button.check { background: transparent; box-shadow: none; border: 1px solid #636366; border-radius: 999px;
+               padding: 0; min-width: 22px; min-height: 22px; }
+button.check label { color: transparent; font-size: 13px; font-weight: bold; }
+button.check.on { background-color: #30D158; border-color: #30D158; }
+button.check.on label { color: #000; }
+button.pri { background: transparent; border: none; box-shadow: none; padding: 0 4px; }
+button.pri label { font-size: 12px; font-weight: bold; }
+.p0 label, label.p0 { color: RED; }
+.p1 label, label.p1 { color: #FF9F0A; }
+.p2 label, label.p2 { color: #0A84FF; }
+.addbox button.pri { background-color: #1c1c1e; border-radius: 10px; padding: 0 10px; }
+entry.bad { color: RED; }
 """).replace("RED", RED)
 # shrink every size >1px by SCALE (keeps 1px borders, 999px circles)
 CSS = re.sub(r"(\d+)px", lambda m: m.group(0) if int(m.group(1)) in (1, 999)
@@ -138,12 +177,17 @@ class CalendarWidget(Gtk.Window):
         self.month = self.today.replace(day=1)
         self.week = week_start(self.today)
         self.tab = "Month"  # always open on Month
+        self.section = "Calendar"  # always open on Calendar
+        self.tasks = load(TASKS_FILE, {})
+        self.task_day = self.today
+        self.draft, self.draft_time, self.draft_pri = "", "", 1
 
         self.set_decorated(False)
         self.set_app_paintable(True)
         self.set_size_request(W, -1)
         self.set_resizable(False)
-        self.set_skip_taskbar_hint(True)
+        self.set_skip_taskbar_hint(False)  # hidden window stays in the dock
+        self.set_icon_name("x-office-calendar")
         self.set_keep_above(self.state.get("pinned", True))
         vis = self.get_screen().get_rgba_visual()
         if vis:
@@ -166,7 +210,8 @@ class CalendarWidget(Gtk.Window):
         self.show_all()
         self.fit_height()
         self.move(*self.state.get("pos", [40, 40]))
-        GLib.timeout_add_seconds(60, self.tick)
+        GLib.timeout_add_seconds(20, self.tick)
+        self.overdue_seen = self.overdue_ids()
 
     # ---------- window behaviour
     def on_key(self, w, e):
@@ -193,8 +238,13 @@ class CalendarWidget(Gtk.Window):
 
     def tick(self):
         if dt.date.today() != self.today:
+            if self.task_day == self.today:
+                self.task_day = dt.date.today()
             self.today = dt.date.today()
             self.build()
+        elif self.section == "Tasks" and self.overdue_ids() != self.overdue_seen:
+            self.build()  # a task just passed its time
+        self.overdue_seen = self.overdue_ids()
         return True
 
     def menu(self, ev):
@@ -203,7 +253,7 @@ class CalendarWidget(Gtk.Window):
         it.set_active(self.state.get("pinned", True))
         it.connect("toggled", lambda *_: self.toggle_pin())
         m.append(it)
-        for label, fn in (("Go to today", self.go_today), ("Quit", self.destroy)):
+        for label, fn in (("Go to today", self.go_today), ("Hide", self.iconify), ("Quit", self.destroy)):
             mi = Gtk.MenuItem(label=label)
             mi.connect("activate", lambda *_a, fn=fn: fn())
             m.append(mi)
@@ -221,6 +271,7 @@ class CalendarWidget(Gtk.Window):
         self.year = self.today.year
         self.month = self.today.replace(day=1)
         self.week = week_start(self.today)
+        self.task_day = self.today
         self.build()
 
     def set_tab(self, tab):
@@ -255,21 +306,26 @@ class CalendarWidget(Gtk.Window):
         for c in self.card.get_children():
             self.card.remove(c)
         self.card.pack_start(self.top_bar(), False, False, 0)
-        self.card.pack_start(self.countdown(), False, False, 0)
-
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        {"Year": self.year_view, "Month": self.month_view, "Week": self.week_view}[self.tab](body)
+        if self.section == "Calendar":
+            self.card.pack_start(self.countdown(), False, False, 0)
+            {"Year": self.year_view, "Month": self.month_view, "Week": self.week_view}[self.tab](body)
+        else:
+            body.set_spacing(8)
+            self.tasks_view(body)
         self.card.pack_start(body, True, True, 0)
+        self.card.pack_end(self.tab_bar(), False, False, 0)
         self.card.show_all()
 
     def fit_height(self):
         """Fixed shape: height of the tallest tab, so no tab ever needs a scroll."""
         cur, tallest = self.tab, 0
+        section, self.section = self.section, "Calendar"
         for t in ("Year", "Month", "Week"):
             self.tab = t
             self.build()
             tallest = max(tallest, self.card.get_preferred_height_for_width(W)[1])
-        self.tab = cur
+        self.tab, self.section = cur, section
         self.build()
         self.set_size_request(W, tallest)
         self.resize(W, tallest)
@@ -277,23 +333,226 @@ class CalendarWidget(Gtk.Window):
 
     def top_bar(self):
         bar = Gtk.Box(spacing=6)
-        seg = css(Gtk.Box(spacing=0), "seg")
-        for t in ("Year", "Month", "Week"):
-            b = css(Gtk.Button(label=t), "active" if t == self.tab else None)
-            b.connect("clicked", lambda _b, t=t: self.set_tab(t))
-            seg.pack_start(b, False, False, 0)
-        bar.pack_start(seg, False, False, 0)
-
-        close = css(Gtk.Button(label="✕"), "flat", "off")
-        close.connect("clicked", lambda *_: self.destroy())
+        for kind, sign, tip, fn in (("close", "×", "Close", self.destroy), ("hide", "–", "Hide to dock", self.iconify)):
+            btn = css(Gtk.Button(label=sign), "light", kind)
+            btn.set_valign(Gtk.Align.CENTER)
+            btn.set_tooltip_text(tip)
+            btn.connect("clicked", lambda _b, fn=fn: fn())
+            bar.pack_start(btn, False, False, 0)
+        if self.section == "Calendar":
+            seg = css(Gtk.Box(spacing=0), "seg")
+            for t in ("Year", "Month", "Week"):
+                b = css(Gtk.Button(label=t), "active" if t == self.tab else None)
+                b.connect("clicked", lambda _b, t=t: self.set_tab(t))
+                seg.pack_start(b, False, False, 0)
+            seg.set_margin_start(6)
+            bar.pack_start(seg, False, False, 0)
         pin = css(Gtk.Button(label="📌"), "flat", None if self.state.get("pinned", True) else "off")
         pin.set_tooltip_text("Keep on top")
         pin.connect("clicked", lambda *_: self.toggle_pin())
         today = css(Gtk.Button(label="Today"), "flat")
         today.connect("clicked", lambda *_: self.go_today())
-        for w in (close, pin, today):
+        for w in (pin, today):
             bar.pack_end(w, False, False, 0)
         return bar
+
+    def tab_bar(self):
+        bar = css(Gtk.Box(spacing=8, homogeneous=True), "tabbar")
+        for name, icon in (("Calendar", "x-office-calendar-symbolic"), ("Tasks", "object-select-symbolic")):
+            b = css(Gtk.Button(), "active" if name == self.section else None)
+            h = Gtk.Box(spacing=6)
+            h.set_halign(Gtk.Align.CENTER)
+            h.pack_start(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU), False, False, 0)
+            h.pack_start(Gtk.Label(label=name), False, False, 0)
+            b.add(h)
+            b.connect("clicked", lambda _b, name=name: self.set_section(name))
+            bar.pack_start(b, True, True, 0)
+        return bar
+
+    def set_section(self, name):
+        self.section = name
+        self.build()
+
+    # ---------- Tasks
+    def is_overdue(self, day, task):
+        if task["done"]:
+            return False
+        if day < self.today:
+            return True
+        return day == self.today and bool(task["time"]) and task["time"] < dt.datetime.now().strftime("%H:%M")
+
+    def overdue_ids(self):
+        d = self.task_day
+        return [i for i, t in enumerate(self.tasks.get(d.isoformat(), [])) if self.is_overdue(d, t)]
+
+    def earlier_open(self):
+        return [(k, t) for k, ts in sorted(self.tasks.items()) if k < self.today.isoformat()
+                for t in ts if not t["done"]]
+
+    def tasks_view(self, body):
+        d = self.task_day
+        tasks = self.tasks.get(d.isoformat(), [])
+        title = "Today" if d == self.today else f"{d:%a, %b %-d}"
+        row = Gtk.Box(spacing=4)
+        row.pack_start(lbl(title, "bigtitle", "red" if d == self.today else None, xalign=0), True, True, 0)
+        for s_, n in (("›", 1), ("‹", -1)):
+            b = css(Gtk.Button(label=s_), "flat")
+            b.connect("clicked", lambda _b, n=n: self.shift_task_day(n))
+            row.pack_end(b, False, False, 0)
+        body.pack_start(row, False, False, 0)
+
+        done = sum(t["done"] for t in tasks)
+        over = sum(self.is_overdue(d, t) for t in tasks)
+        summary = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6), "cdbox")
+        line = Gtk.Box()
+        line.pack_start(lbl(f"{done} of {len(tasks)} done", "cd-text", xalign=0), True, True, 0)
+        if over:
+            line.pack_end(lbl(f"{over} overdue", "cd-big", xalign=1), False, False, 0)
+        summary.pack_start(line, False, False, 0)
+        pb = Gtk.ProgressBar()
+        pb.set_fraction(done / len(tasks) if tasks else 0)
+        summary.pack_start(pb, False, False, 0)
+        body.pack_start(summary, False, False, 0)
+
+        earlier = self.earlier_open()
+        if d == self.today and earlier:
+            carry = Gtk.Box(spacing=6)
+            see = css(Gtk.Button(label=f"{len(earlier)} unfinished from earlier days"), "flat")
+            see.set_tooltip_text("Show the oldest day")
+            see.connect("clicked", lambda *_: self.shift_task_day((dt.date.fromisoformat(earlier[0][0]) - d).days))
+            allb = css(Gtk.Button(label="Carry all"), "flat")
+            allb.connect("clicked", lambda *_: self.carry_all())
+            carry.pack_start(see, False, False, 0)
+            carry.pack_end(allb, False, False, 0)
+            body.pack_start(carry, False, False, 0)
+
+        lst = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        order = sorted(enumerate(tasks), key=lambda p: (p[1]["done"], p[1]["pri"], p[1]["time"] or "99:99"))
+        for i, t in order:
+            lst.pack_start(self.task_row(d, i, t), False, False, 0)
+        if not tasks:
+            lst.pack_start(lbl("No tasks for this day", "none"), False, False, 20)
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.add(lst)
+        body.pack_start(sw, True, True, 0)
+
+        add = css(Gtk.Box(spacing=6), "addbox")
+        ent = Gtk.Entry(width_chars=8)
+        ent.set_placeholder_text("New task + Enter")
+        ent.set_text(self.draft)
+        tm = Gtk.Entry(width_chars=6, max_width_chars=6, max_length=5)
+        tm.set_placeholder_text("Time")
+        tm.set_tooltip_text("Optional, 24-hour HH:MM")
+        tm.set_text(self.draft_time)
+        pr = css(Gtk.Button(label=PRIORITIES[self.draft_pri]), "pri", f"p{self.draft_pri}")
+        pr.set_tooltip_text("Priority (click to change)")
+        ent.connect("changed", lambda e: setattr(self, "draft", e.get_text()))
+        tm.connect("changed", lambda e: (setattr(self, "draft_time", e.get_text()),
+                                         e.get_style_context().remove_class("bad")))
+        pr.connect("clicked", lambda b: self.cycle_draft_pri(b))
+        for w in (ent, tm):
+            w.connect("activate", lambda _w, tm=tm: self.add_task(tm))
+        add.pack_start(ent, True, True, 0)
+        add.pack_start(tm, False, False, 0)
+        add.pack_start(pr, False, False, 0)
+        body.pack_start(add, False, False, 0)
+
+    def task_row(self, d, i, t):
+        over = self.is_overdue(d, t)
+        row = css(Gtk.Box(spacing=8), "task", "done" if t["done"] else None, "over" if over else None)
+        chk = css(Gtk.Button(label="✓"), "check", "on" if t["done"] else None)
+        chk.set_valign(Gtk.Align.CENTER)
+        chk.connect("clicked", lambda *_: self.toggle_task(d, i))
+        row.pack_start(chk, False, False, 0)
+        mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        text = lbl(t["text"], "ttext", xalign=0)
+        text.set_line_wrap(True)
+        text.set_line_wrap_mode(2)  # WORD_CHAR
+        text.set_max_width_chars(12)
+        mid.pack_start(text, False, False, 0)
+        meta = [t["time"]] if t["time"] else []
+        if over:
+            meta.append("Overdue")
+        if meta:
+            mid.pack_start(lbl(" · ".join(meta), "tmeta", xalign=0), False, False, 0)
+        row.pack_start(mid, True, True, 0)
+        x = css(Gtk.Button(label="✕"), "x")
+        x.connect("clicked", lambda *_: self.del_task(d, i))
+        row.pack_end(x, False, False, 0)
+        if not t["done"]:
+            nxt = self.today if d < self.today else d + dt.timedelta(days=1)
+            mv = css(Gtk.Button(label="↪"), "flat")
+            mv.set_tooltip_text("Carry to today" if d < self.today else "Carry to next day")
+            mv.connect("clicked", lambda *_: self.carry(d, i, nxt))
+            row.pack_end(mv, False, False, 0)
+        pr = css(Gtk.Button(label=PRIORITIES[t["pri"]][0]), "pri", f"p{t['pri']}")
+        pr.set_tooltip_text(f"{PRIORITIES[t['pri']]} priority (click to change)")
+        pr.connect("clicked", lambda *_: self.cycle_task_pri(d, i))
+        row.pack_end(pr, False, False, 0)
+        return row
+
+    def shift_task_day(self, n):
+        self.task_day += dt.timedelta(days=n)
+        self.build()
+
+    def cycle_draft_pri(self, button):
+        ctx = button.get_style_context()
+        ctx.remove_class(f"p{self.draft_pri}")
+        self.draft_pri = (self.draft_pri + 1) % 3
+        ctx.add_class(f"p{self.draft_pri}")
+        button.set_label(PRIORITIES[self.draft_pri])
+
+    def add_task(self, time_entry):
+        text, raw = self.draft.strip(), self.draft_time.strip()
+        if not text:
+            return
+        when = ""
+        if raw:
+            m = re.fullmatch(r"([01]?\d|2[0-3])[:.]?([0-5]\d)", raw)
+            if not m:
+                css(time_entry, "bad")  # keep the draft so the time can be fixed
+                return
+            when = f"{int(m[1]):02d}:{m[2]}"
+        self.tasks.setdefault(self.task_day.isoformat(), []).append(
+            {"text": text, "time": when, "pri": self.draft_pri, "done": False})
+        self.draft, self.draft_time, self.draft_pri = "", "", 1
+        self.save_tasks()
+
+    def toggle_task(self, d, i):
+        t = self.tasks[d.isoformat()][i]
+        t["done"] = not t["done"]
+        self.save_tasks()
+
+    def cycle_task_pri(self, d, i):
+        t = self.tasks[d.isoformat()][i]
+        t["pri"] = (t["pri"] + 1) % 3
+        self.save_tasks()
+
+    def del_task(self, d, i):
+        self.tasks[d.isoformat()].pop(i)
+        self.save_tasks()
+
+    def move_task(self, d, i, to):
+        t = self.tasks[d.isoformat()].pop(i)
+        self.tasks.setdefault(to.isoformat(), []).append(t)
+
+    def carry(self, d, i, to):
+        self.move_task(d, i, to)
+        self.save_tasks()
+
+    def carry_all(self):
+        for k in [k for k in self.tasks if k < self.today.isoformat()]:
+            for i in reversed(range(len(self.tasks[k]))):
+                if not self.tasks[k][i]["done"]:
+                    self.move_task(dt.date.fromisoformat(k), i, self.today)
+        self.save_tasks()
+
+    def save_tasks(self):
+        self.tasks = {k: v for k, v in self.tasks.items() if v}
+        save(TASKS_FILE, self.tasks)
+        self.overdue_seen = self.overdue_ids()
+        self.build()
 
     def countdown(self):
         t = self.today
@@ -302,10 +561,11 @@ class CalendarWidget(Gtk.Window):
         doy = t.timetuple().tm_yday
         mdays = calendar.monthrange(t.year, t.month)[1]
         wpos = (t - week_start(t)).days + 1
+        left = lambda n: f"{n} day{'' if n == 1 else 's'} left"
         rows = [
-            (f"{ydays - doy} days left in {t.year}", f"Day {doy} of {ydays}", doy / ydays),
-            (f"{mdays - t.day} days left in {t:%B}", f"Day {t.day} of {mdays}", t.day / mdays),
-            (f"{7 - wpos} days left this week", f"Day {wpos} of 7", wpos / 7),
+            (f"{left(ydays - doy)} in {t.year}", f"Day {doy} of {ydays}", doy / ydays),
+            (f"{left(mdays - t.day)} in {t:%B}", f"Day {t.day} of {mdays}", t.day / mdays),
+            (f"{left(7 - wpos)} this week", f"Day {wpos} of 7", wpos / 7),
         ]
         for big, small, frac in rows:
             line = Gtk.Box(spacing=6)
