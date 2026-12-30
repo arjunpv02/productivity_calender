@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import os
 import re
+import time
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -17,6 +18,9 @@ CONF_DIR = os.path.expanduser("~/.config/calendar-widget")
 EVENTS_FILE = os.path.join(CONF_DIR, "events.json")
 STATE_FILE = os.path.join(CONF_DIR, "state.json")
 TASKS_FILE = os.path.join(CONF_DIR, "tasks.json")
+NOTES_FILE = os.path.join(CONF_DIR, "notes.json")
+KEEP_DELETED = 30 * 86400
+BOX, TICK = "○ ", "● "
 PRIORITIES = ("High", "Medium", "Low")
 SCALE = 0.75
 EV_LIST_H = 60  # px of Month event list before it scrolls
@@ -130,6 +134,17 @@ button.pri label { font-size: 12px; font-weight: bold; }
 .p2 label, label.p2 { color: #0A84FF; }
 .addbox button.pri { background-color: #1c1c1e; border-radius: 10px; padding: 0 10px; }
 entry.bad { color: RED; }
+
+/* notes (iOS style) */
+button.gold { background: transparent; border: none; box-shadow: none; padding: 2px 6px; }
+button.gold label { color: #FFD60A; font-size: 15px; }
+.group { background-color: #1c1c1e; border-radius: 12px; }
+button.note { background: transparent; border: none; box-shadow: none; border-radius: 12px; padding: 7px 12px; }
+button.note:hover { background-color: #2c2c2e; }
+.ntitle { font-size: 14px; font-weight: bold; color: #fff; }
+.nsub { font-size: 12px; color: #8E8E93; }
+.nhead { font-size: 18px; font-weight: bold; color: #fff; }
+textview, textview text { background-color: #000000; color: #ffffff; font-size: 15px; caret-color: #FFD60A; }
 """).replace("RED", RED)
 # shrink every size >1px by SCALE (keeps 1px borders, 999px circles)
 CSS = re.sub(r"(\d+)px", lambda m: m.group(0) if int(m.group(1)) in (1, 999)
@@ -140,14 +155,20 @@ def load(path, default):
     try:
         with open(path) as f:
             return json.load(f)
-    except Exception:
+    except FileNotFoundError:
+        return default
+    except Exception:  # damaged file: keep a copy before anything overwrites it
+        os.replace(path, f"{path}.damaged-{int(time.time())}")
         return default
 
 
 def save(path, data):
     os.makedirs(CONF_DIR, exist_ok=True)
-    with open(path, "w") as f:
+    with open(path + ".tmp", "w") as f:
         json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".tmp", path)  # a crash mid-write never loses the old file
 
 
 def css(widget, *classes):
@@ -180,7 +201,11 @@ class CalendarWidget(Gtk.Window):
         self.section = "Calendar"  # always open on Calendar
         self.tasks = load(TASKS_FILE, {})
         self.task_day = self.today
-        self.draft, self.draft_time, self.draft_pri = "", "", 1
+        self.draft, self.draft_time, self.draft_pri = self.state.get("task_draft", ["", "", 1])
+        self.event_drafts = self.state.get("event_drafts", {})
+        old = time.time() - KEEP_DELETED
+        self.notes = [n for n in load(NOTES_FILE, []) if not n["deleted"] or n["deleted"] > old]
+        self.note, self.query, self.show_deleted = None, "", False
 
         self.set_decorated(False)
         self.set_app_paintable(True)
@@ -216,7 +241,10 @@ class CalendarWidget(Gtk.Window):
     # ---------- window behaviour
     def on_key(self, w, e):
         if e.keyval == Gdk.KEY_Escape:
-            self.destroy()
+            if self.section == "Notes" and self.note:
+                self.close_note()
+            else:
+                self.destroy()
 
     def on_press(self, w, ev):
         if ev.button == 1:
@@ -312,7 +340,7 @@ class CalendarWidget(Gtk.Window):
             {"Year": self.year_view, "Month": self.month_view, "Week": self.week_view}[self.tab](body)
         else:
             body.set_spacing(8)
-            self.tasks_view(body)
+            {"Tasks": self.tasks_view, "Notes": self.notes_view}[self.section](body)
         self.card.pack_start(body, True, True, 0)
         self.card.pack_end(self.tab_bar(), False, False, 0)
         self.card.show_all()
@@ -352,13 +380,14 @@ class CalendarWidget(Gtk.Window):
         pin.connect("clicked", lambda *_: self.toggle_pin())
         today = css(Gtk.Button(label="Today"), "flat")
         today.connect("clicked", lambda *_: self.go_today())
-        for w in (pin, today):
+        for w in (pin,) if self.section == "Notes" else (pin, today):
             bar.pack_end(w, False, False, 0)
         return bar
 
     def tab_bar(self):
         bar = css(Gtk.Box(spacing=8, homogeneous=True), "tabbar")
-        for name, icon in (("Calendar", "x-office-calendar-symbolic"), ("Tasks", "object-select-symbolic")):
+        for name, icon in (("Calendar", "x-office-calendar-symbolic"), ("Tasks", "object-select-symbolic"),
+                           ("Notes", "accessories-text-editor-symbolic")):
             b = css(Gtk.Button(), "active" if name == self.section else None)
             h = Gtk.Box(spacing=6)
             h.set_halign(Gtk.Align.CENTER)
@@ -366,10 +395,13 @@ class CalendarWidget(Gtk.Window):
             h.pack_start(Gtk.Label(label=name), False, False, 0)
             b.add(h)
             b.connect("clicked", lambda _b, name=name: self.set_section(name))
+            b.set_tooltip_text("My Notes" if name == "Notes" else name)
             bar.pack_start(b, True, True, 0)
         return bar
 
     def set_section(self, name):
+        self.drop_empty_note()
+        self.note, self.show_deleted = None, False
         self.section = name
         self.build()
 
@@ -447,8 +479,8 @@ class CalendarWidget(Gtk.Window):
         tm.set_text(self.draft_time)
         pr = css(Gtk.Button(label=PRIORITIES[self.draft_pri]), "pri", f"p{self.draft_pri}")
         pr.set_tooltip_text("Priority (click to change)")
-        ent.connect("changed", lambda e: setattr(self, "draft", e.get_text()))
-        tm.connect("changed", lambda e: (setattr(self, "draft_time", e.get_text()),
+        ent.connect("changed", lambda e: (setattr(self, "draft", e.get_text()), self.save_draft()))
+        tm.connect("changed", lambda e: (setattr(self, "draft_time", e.get_text()), self.save_draft(),
                                          e.get_style_context().remove_class("bad")))
         pr.connect("clicked", lambda b: self.cycle_draft_pri(b))
         for w in (ent, tm):
@@ -502,6 +534,7 @@ class CalendarWidget(Gtk.Window):
         self.draft_pri = (self.draft_pri + 1) % 3
         ctx.add_class(f"p{self.draft_pri}")
         button.set_label(PRIORITIES[self.draft_pri])
+        self.save_draft()
 
     def add_task(self, time_entry):
         text, raw = self.draft.strip(), self.draft_time.strip()
@@ -517,6 +550,7 @@ class CalendarWidget(Gtk.Window):
         self.tasks.setdefault(self.task_day.isoformat(), []).append(
             {"text": text, "time": when, "pri": self.draft_pri, "done": False})
         self.draft, self.draft_time, self.draft_pri = "", "", 1
+        self.save_draft()
         self.save_tasks()
 
     def toggle_task(self, d, i):
@@ -690,6 +724,7 @@ class CalendarWidget(Gtk.Window):
             ent = Gtk.Entry()
             ent.set_placeholder_text(f"Add event on {d:%b %-d} + Enter")
             ent.connect("activate", lambda e, d=d: self.add_event(d, e.get_text()))
+            self.keep_draft(ent, d)
             body.pack_start(ent, False, False, 0)
 
     # ---------- Week
@@ -734,6 +769,7 @@ class CalendarWidget(Gtk.Window):
             ent = Gtk.Entry()
             ent.set_placeholder_text(f"Add event on {self.sel:%a %b %-d} + Enter")
             ent.connect("activate", lambda e: self.add_event(self.sel, e.get_text()))
+            self.keep_draft(ent, self.sel)
             body.pack_start(ent, False, False, 0)
 
     # ---------- events
@@ -741,6 +777,8 @@ class CalendarWidget(Gtk.Window):
         text = text.strip()
         if text:
             self.events.setdefault(d.isoformat(), []).append(text)
+            self.event_drafts.pop(d.isoformat(), None)
+            save(STATE_FILE, self.state)
             save(EVENTS_FILE, self.events)
             self.build()
 
@@ -751,6 +789,220 @@ class CalendarWidget(Gtk.Window):
             del self.events[k]
         save(EVENTS_FILE, self.events)
         self.build()
+
+
+    # ---------- autosave of half-typed entries
+    def save_draft(self):
+        self.state["task_draft"] = [self.draft, self.draft_time, self.draft_pri]
+        save(STATE_FILE, self.state)
+
+    def keep_draft(self, entry, d):
+        k = d.isoformat()
+        entry.set_text(self.event_drafts.get(k, ""))
+
+        def changed(e):
+            if e.get_text():
+                self.event_drafts[k] = e.get_text()
+            else:
+                self.event_drafts.pop(k, None)
+            self.state["event_drafts"] = self.event_drafts
+            save(STATE_FILE, self.state)
+        entry.connect("changed", changed)
+
+    # ---------- My Notes
+    def save_notes(self):
+        save(NOTES_FILE, [n for n in self.notes if n["text"].strip()])
+
+    def drop_empty_note(self):
+        self.notes = [n for n in self.notes if n["text"].strip()]
+
+    def new_note(self):
+        self.note = {"text": "", "pinned": False, "updated": time.time(), "deleted": 0}
+        self.notes.append(self.note)
+        self.build()
+
+    def open_note(self, note):
+        self.note = note
+        self.build()
+
+    def close_note(self):
+        self.drop_empty_note()
+        self.note = None
+        self.build()
+
+    def note_action(self, note, **changes):
+        note.update(changes)
+        self.save_notes()
+        self.note = None
+        self.build()
+
+    def purge_note(self, note):
+        self.notes.remove(note)
+        self.save_notes()
+        self.note = None
+        self.build()
+
+    def note_group(self, n):
+        if n["pinned"] and not n["deleted"]:
+            return "Pinned"
+        d = dt.date.fromtimestamp(n["updated"])
+        age = (self.today - d).days
+        if age <= 0:
+            return "Today"
+        if age == 1:
+            return "Yesterday"
+        if age <= 7:
+            return "Previous 7 Days"
+        if age <= 30:
+            return "Previous 30 Days"
+        return f"{d:%B}" if d.year == self.today.year else str(d.year)
+
+    def gold(self, label, fn, tip=None):
+        b = css(Gtk.Button(label=label), "gold")
+        b.connect("clicked", lambda *_: fn())
+        if tip:
+            b.set_tooltip_text(tip)
+        return b
+
+    def notes_view(self, body):
+        if self.note:
+            return self.note_editor(body)
+        title = "Recently Deleted" if self.show_deleted else "My Notes"
+        body.pack_start(lbl(title, "bigtitle", xalign=0), False, False, 0)
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text("Search")
+        search.set_text(self.query)
+        body.pack_start(search, False, False, 0)
+        lst = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        def fill(*_):
+            self.query = search.get_text()
+            for c in lst.get_children():
+                lst.remove(c)
+            q = self.query.lower()
+            found = sorted((n for n in self.notes if bool(n["deleted"]) == self.show_deleted
+                            and q in n["text"].lower()),
+                           key=lambda n: (n["deleted"] > 0 or not n["pinned"], -n["updated"]))
+            group = box = None
+            for n in found:
+                if self.note_group(n) != group:
+                    group = self.note_group(n)
+                    lst.pack_start(lbl(group, "nhead", xalign=0), False, False, 0)
+                    box = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "group")
+                    lst.pack_start(box, False, False, 0)
+                else:
+                    box.pack_start(Gtk.Separator(), False, False, 0)
+                box.pack_start(self.note_row(n), False, False, 0)
+            if not found:
+                lst.pack_start(lbl("No Notes", "none"), False, False, 30)
+            lst.show_all()
+
+        search.connect("changed", fill)
+        fill()
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.add(lst)
+        body.pack_start(sw, True, True, 0)
+
+        foot = Gtk.Box()
+        live = sum(not n["deleted"] for n in self.notes)
+        gone = len(self.notes) - live
+
+        def flip():
+            self.show_deleted = not self.show_deleted
+            self.build()
+        if self.show_deleted:
+            foot.pack_start(self.gold("‹ Notes", flip), False, False, 0)
+        else:
+            if gone:
+                foot.pack_start(self.gold(f"Deleted ({gone})", flip), False, False, 0)
+            foot.set_center_widget(lbl(f"{live} Note{'' if live == 1 else 's'}", "nsub"))
+            foot.pack_end(self.gold("✎ New", self.new_note, "New note"), False, False, 0)
+        body.pack_start(foot, False, False, 0)
+
+    def note_row(self, n):
+        lines = [l.strip() for l in n["text"].splitlines() if l.strip()] or ["New Note"]
+        d = dt.datetime.fromtimestamp(n["updated"])
+        when = f"{d:%H:%M}" if d.date() == self.today else f"{d:%-d/%m/%y}"
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for text, cls in ((lines[0], "ntitle"),
+                          (f"{when}  {lines[1] if len(lines) > 1 else 'No additional text'}", "nsub")):
+            l = lbl(text, cls, xalign=0)
+            l.set_ellipsize(3)
+            l.set_max_width_chars(10)
+            v.pack_start(l, False, False, 0)
+        b = css(Gtk.Button(), "note")
+        b.add(v)
+        b.connect("clicked", lambda *_: self.open_note(n))
+        return b
+
+    def note_editor(self, body):
+        n = self.note
+        view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        buf = view.get_buffer()
+        buf.set_text(n["text"])
+        bold = buf.create_tag("title", weight=700, scale=1.35)
+
+        def style():
+            buf.remove_all_tags(*buf.get_bounds())
+            end = buf.get_start_iter()
+            if not end.ends_line():
+                end.forward_to_line_end()
+            buf.apply_tag(bold, buf.get_start_iter(), end)
+
+        def changed(*_):  # autosave on every change
+            n["text"] = buf.get_text(*buf.get_bounds(), True)
+            n["updated"] = time.time()
+            style()
+            self.save_notes()
+        style()
+        buf.connect("changed", changed)
+
+        top = Gtk.Box()
+        top.pack_start(self.gold("‹ Notes", self.close_note), False, False, 0)
+        if n["deleted"]:
+            top.pack_end(self.gold("Delete Forever", lambda: self.purge_note(n)), False, False, 0)
+            top.pack_end(self.gold("Recover", lambda: self.note_action(n, deleted=0)), False, False, 0)
+            view.set_editable(False)
+        else:
+            top.pack_end(self.gold("Delete", lambda: self.note_action(n, deleted=time.time())), False, False, 0)
+
+            def pin():
+                n["pinned"] = not n["pinned"]
+                self.save_notes()
+                self.build()
+            top.pack_end(self.gold("Unpin" if n["pinned"] else "Pin", pin), False, False, 0)
+        body.pack_start(top, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.add(view)
+        body.pack_start(sw, True, True, 0)
+
+        def line_start():
+            it = buf.get_iter_at_mark(buf.get_insert())
+            it.set_line_offset(0)
+            return it
+
+        def checklist(tick):
+            it = line_start()
+            end = it.copy()
+            end.forward_chars(2)
+            cur = buf.get_text(it, end, True)
+            if tick:
+                new = {BOX: TICK, TICK: BOX}.get(cur, BOX)
+            else:
+                new = "" if cur in (BOX, TICK) else BOX
+            if cur in (BOX, TICK):
+                buf.delete(it, end)
+            buf.insert(line_start(), new)
+            view.grab_focus()
+        if not n["deleted"]:
+            foot = Gtk.Box()
+            foot.pack_start(self.gold("○ Checklist", lambda: checklist(False)), False, False, 0)
+            foot.pack_start(self.gold("● Tick line", lambda: checklist(True)), False, False, 0)
+            body.pack_start(foot, False, False, 0)
+            GLib.idle_add(view.grab_focus)
 
 
 class CalendarApp(Gtk.Application):
