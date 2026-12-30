@@ -158,3 +158,10 @@ textarea::first-line { font-weight: bold; }
 .nfoot.left { justify-content: flex-start; }
 .count { color: var(--grey); font-size: 1.1em; }
 body.desktop textarea, body.desktop .note { -webkit-app-region: no-drag; }
+
+/* server screen */
+.nsubtext { color: var(--grey); font-size: 1.2em; overflow-wrap: anywhere; }
+.check-row { font-size: 1.2em; display: flex; gap: .6em; align-items: center; }
+.check-row input { width: auto; }
+.tasks > .flat { align-self: flex-start; }
+body.desktop .check-row, body.desktop input { -webkit-app-region: no-drag; }
