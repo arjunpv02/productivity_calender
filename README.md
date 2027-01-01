@@ -1,5 +1,7 @@
 # Calendar Widget
 
+Coding agents: start at [AGENTS.md](AGENTS.md).
+
 Dark iPhone-style calendar: **Year / Month / Week** tabs, Monday-first weeks, past days dimmed, red
 "days left" countdown (year / month / week), events per day. Opens on Month.
 
